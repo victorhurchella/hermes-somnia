@@ -102,6 +102,7 @@ class JudgmentResult:
     approved: list = field(default_factory=list)  # keys approved tonight (ticked in the inbox)
     warnings: list = field(default_factory=list)
     errors: list = field(default_factory=list)
+    unread: int = 0  # turns a failed call left for the next night
     cursor: tuple = (0, 0)
     quiet: bool = False
 
@@ -142,6 +143,18 @@ def _is_rejected(criterion: str, rejected: list[Judgment]) -> bool:
     return any(j.key == key or jaccard(j.criterion, criterion) >= REJECT_SIMILARITY for j in rejected)
 
 
+def _bad_reply(raw: str) -> str:
+    """What came back instead of an observations array, without quoting it (it may hold the user's words)."""
+    text = (raw or "").strip()
+    if not text:
+        return "the model returned an empty reply"
+    if "{" not in text:
+        return f"the model's reply was not JSON ({len(text)} chars)"
+    if parse_json_object(text) is None:
+        return f"the model's JSON was cut off or malformed ({len(text)} chars)"
+    return f"the model's reply had no observations array ({len(text)} chars)"
+
+
 def extract(store: Store, fragments: list[Fragment], complete: Optional[Complete], settings, now: float,
             result: JudgmentResult, *, old_cursor: int, new_cursor: int) -> int:
     """One model call per chunk. Returns the cursor to store: ``new_cursor`` when every chunk was read,
@@ -165,9 +178,10 @@ def extract(store: Store, fragments: list[Fragment], complete: Optional[Complete
             break
         result.llm_calls += 1
         try:
-            data = parse_json_object(complete(system, "FRAGMENTS:\n" + render_chunk(chunk), 2500))
+            raw = complete(system, "FRAGMENTS:\n" + render_chunk(chunk), 2500)
+            data = parse_json_object(raw)
             if not data or not isinstance(data.get("observations"), list):
-                raise ValueError("no observations array")
+                raise ValueError(_bad_reply(raw))
         except Exception as exc:  # noqa: BLE001 - one bad chunk never aborts the sweep
             result.llm_errors += 1
             first = chunk[0].message_id
@@ -179,8 +193,10 @@ def extract(store: Store, fragments: list[Fragment], complete: Optional[Complete
                 result.errors.append(f"insights: skipped a chunk after {CHUNK_FAIL_NIGHTS} failed nights ({detail})")
                 continue
             store.put("insight_chunk_fail", {"first": first, "nights": nights})
-            result.warnings.append(f"insights: extraction failed, will retry ({detail})")
             unread = [f for c in chunks[n:] for f in c]
+            result.unread = len(unread)
+            # an error, not a warning: a night that read nothing must not look like an empty night
+            result.errors.append(f"insights: could not read {len(unread)} turn(s), will retry tomorrow ({detail})")
             break
         for item in data["observations"][:MAX_PER_CHUNK]:
             if not isinstance(item, dict):

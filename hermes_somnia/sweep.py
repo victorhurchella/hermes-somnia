@@ -502,14 +502,18 @@ def _insights_night(store: Store, settings: Settings, summary: SweepSummary, llm
 
 def insights_block(summary: SweepSummary) -> list[str]:
     res = summary.judgment
-    lines = [f"- Read {res.fragments} turn(s); {res.observations} new observation(s), "
-             f"{summary.waiting} waiting for a second occasion."]
+    if res.unread:
+        lines = [f"- Could not read {res.unread} of {res.fragments} turn(s); they will be read again tomorrow."]
+    else:
+        lines = [f"- Read {res.fragments} turn(s); {res.observations} new observation(s), "
+                 f"{summary.waiting} waiting for a second occasion."]
     lines += [f"- Proposed: {summary.insight_titles.get(k, k)} (`{k}`)" for k in res.proposed]
     lines += [f"- Approved from the inbox: {summary.insight_titles.get(k, k)} (`{k}`)" for k in res.approved]
     if res.attached:
         lines.append(f"- {res.attached} observation(s) became new occasions of existing insights.")
-    if not res.proposed and not res.approved:
+    if not res.proposed and not res.approved and not res.errors:
         lines.append("- Nothing to propose. An empty night is normal.")
+    lines += [f"- Error: {e}" for e in res.errors]  # the night's insight errors live with its insight lines
     return lines
 
 
@@ -535,6 +539,9 @@ def morning_report(summary: SweepSummary, alarm: Optional[dict] = None) -> str:
     if not (learned or proposed or approved):
         if d.quiet:
             lines.append("☾ Somnia: a quiet night, no new conversations.")
+        elif d.judgment.unread and not d.facts:
+            lines.append(f"☾ Somnia could not read {d.judgment.unread} of {d.judgment.fragments} new turns; "
+                         "it will try again tomorrow.")
         elif d.facts:
             lines.append(f"☾ Somnia read {d.light.fragments} new turns; nothing was ready to remember yet.")
         else:
@@ -565,7 +572,8 @@ def render_summary(summary: SweepSummary, verbose: bool = False) -> str:
                      f"({d.light.new_entries} new, {d.light.reinforced} reinforced), {d.staged} staged, "
                      f"{len(d.selected)} promoted of {d.ranked} candidate(s), {d.llm_calls} LLM call(s).")
         lines += deep_block(d)[1:] if (d.selected or verbose) else []
-    if d.focus in ("insights", "both"):
+    insights = d.focus in ("insights", "both")
+    if insights:
         lines.append(f"{head} insights: {d.llm_calls} LLM call(s)." if d.facts else
                      f"{head}: looking for insights, {d.llm_calls} LLM call(s).")
         lines += insights_block(d)
@@ -582,7 +590,7 @@ def render_summary(summary: SweepSummary, verbose: bool = False) -> str:
         lines.append(f"- {d.light.llm_errors} extraction call(s) failed (heuristic fallback used).")
     if d.light.rejected_hits:
         lines.append(f"- {d.light.rejected_hits} observation(s) matched facts you told Somnia to forget.")
-    lines += [f"- Error: {e}" for e in d.errors]
+    lines += [f"- Error: {e}" for e in d.errors if not (insights and e in d.judgment.errors)]
     lines += [f"- Note: {w}" for w in d.warnings]
     if verbose and d.dry_run and d.vault_lines:
         lines += ["", "Vault note preview:", *d.vault_lines]

@@ -21,7 +21,7 @@ from hermes_somnia.sinks import entry_flags, size_of
 
 from hermes_somnia.config import Settings
 from hermes_somnia.ingest import Fragment, read_fragments
-from hermes_somnia.insights import alarm
+from hermes_somnia.insights import alarm, nights
 from hermes_somnia.store import Judgment, Store
 from hermes_somnia.sweep import morning_report, render_summary, run_sweep
 
@@ -208,10 +208,23 @@ class Extraction(Base):
         bad = ScriptedLLM(judge_extract=lambda u: "not json at all")
         for night in (1, 2):
             cursor, res = self.run_extract(bad)
-            self.assertEqual((cursor, res.llm_errors, res.errors), (0, 1, []))
+            self.assertEqual((cursor, res.llm_errors, res.unread), (0, 1, 4))
+            self.assertEqual(res.errors, ["insights: could not read 4 turn(s), will retry tomorrow "
+                                          "(ValueError: the model's reply was not JSON (15 chars))"])
         cursor, res = self.run_extract(bad)
-        self.assertEqual(cursor, 4)
+        self.assertEqual((cursor, res.unread), (4, 0))
         self.assertIn("skipped a chunk after 3 failed nights", res.errors[0])
+
+    def test_a_bad_reply_says_what_came_back(self):
+        replies = {"": "the model returned an empty reply",
+                   '{"observations": [{"criterion": "cut': "the model's JSON was cut off or malformed (36 chars)",
+                   '{"insights": []}': "the model's reply had no observations array (16 chars)"}
+        for reply, reason in replies.items():
+            with self.subTest(reply):
+                self.store.put("insight_chunk_fail", {})
+                _, res = self.run_extract(ScriptedLLM(judge_extract=lambda u, r=reply: r))
+                self.assertEqual(res.errors, [f"insights: could not read 4 turn(s), will retry tomorrow "
+                                              f"(ValueError: {reason})"])
 
     def test_without_a_model_nothing_moves(self):
         cursor, res = self.run_extract(None, old=7, new=9)
@@ -552,6 +565,28 @@ class SweepInsights(Base):
         finally:
             store.close()
         self.assertEqual(self.notes(), [])
+
+    def test_a_night_that_could_not_read_says_so_and_is_marked_failed(self):
+        llm = ScriptedLLM(judge_extract=lambda u: RuntimeError("401 OAuth token expired"))
+        db = self.tmp / "nights.db"
+        make_sessions_db(db, [("s", "desktop", "user", f"please rename the file number {n}", NOW + n * DAY - 60, None)
+                              for n in range(2)])
+        for n in range(2):
+            s = run_sweep(self.settings, complete=llm, backend=self.mem, now=NOW + n * DAY, base_dir=self.state,
+                          sessions_db=db)
+        report = morning_report(s)
+        self.assertIn("☾ Somnia could not read 2 of 2 new turns; it will try again tomorrow.", report)
+        self.assertIn("⚠ insights: could not read 2 turn(s), will retry tomorrow "
+                      "(RuntimeError: 401 OAuth token expired)", report)
+        self.assertNotIn("that is normal", report)
+        summary = render_summary(s)
+        self.assertEqual(summary.count("401 OAuth token expired"), 1)
+        self.assertNotIn("An empty night is normal", summary)
+        store = Store(self.state / "state.db")
+        try:  # what the sleep chart and the errors alarm read (a warning used to leave it at 0)
+            self.assertEqual(nights(store, 60)[-1]["errors"], 1)
+        finally:
+            store.close()
 
     def test_facts_focus_makes_no_judgment_call_and_both_keeps_two_cursors(self):
         llm = judge_llm()
